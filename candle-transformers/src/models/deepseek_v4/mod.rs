@@ -10,8 +10,8 @@
 //! scaling).
 
 use crate::serde_default_fn;
-use candle::{DType, Device, Error, Result, Tensor, D};
-use candle_nn::{rms_norm, Activation, Linear, Module, RmsNorm, VarBuilder};
+use candle::{DType, Device, Result, Tensor, D};
+use candle_nn::{rms_norm, Linear, Module, RmsNorm, VarBuilder};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ impl Fp8Compute {
         let mut blas = self
             .blas
             .lock()
-            .map_err(|e| Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
+            .map_err(|e| candle::Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
         fp8_gemm::fp8_linear(&mut blas, act, w, out_dtype)
     }
 
@@ -58,7 +58,7 @@ impl Fp8Compute {
         let mut blas = self
             .blas
             .lock()
-            .map_err(|e| Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
+            .map_err(|e| candle::Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
         fp8_gemm::fp8_grouped_linear(&mut blas, act, w, n_groups, out_dtype)
     }
 }
@@ -1291,12 +1291,6 @@ impl CsaCompressionState {
             overlap_kv: None,
             overlap_gate: None,
         }
-    }
-}
-
-impl Default for CsaCompressionState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
