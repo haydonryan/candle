@@ -10,8 +10,8 @@
 //! scaling).
 
 use crate::serde_default_fn;
-use candle::{DType, Device, Result, Tensor, D};
-use candle_nn::{rms_norm, Linear, Module, RmsNorm, VarBuilder};
+use candle::{DType, Device, Error, Result, Tensor, D};
+use candle_nn::{rms_norm, Activation, Linear, Module, RmsNorm, VarBuilder};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -19,11 +19,16 @@ use std::sync::Arc;
 pub mod fp8_gemm;
 
 /// Shared cuBLASLt handle used for the fp8-compute path (fp8 x fp8 GEMM with
-/// fp32 accumulation). Wrapped in `RefCell` so it can be borrowed mutably from
-/// `&self` methods (attention forward is `&mut self`, MoE forward is `&self`).
+/// fp32 accumulation). Wrapped in a `Mutex` so it can be borrowed mutably from
+/// `&self` methods (attention forward is `&mut self`, MoE forward is `&self`)
+/// and so `Fp8Compute` is `Sync`: the raw cuBLASLt handle is a stable per-device
+/// context that may be used from any thread as long as calls are serialized
+/// (one enqueued launch at a time). The mutex serializes concurrent `linear`
+/// launches; each enqueues onto its bound stream before releasing the lock, so
+/// per-stream ordering and fp8 numerics are unchanged.
 #[cfg(feature = "cuda")]
 struct Fp8Compute {
-    blas: std::cell::RefCell<fp8_gemm::BlasLt>,
+    blas: std::sync::Mutex<fp8_gemm::BlasLt>,
 }
 
 #[cfg(feature = "cuda")]
@@ -31,12 +36,16 @@ impl Fp8Compute {
     fn new(dev: &Device) -> Result<Self> {
         let stream = dev.as_cuda_device()?.cuda_stream();
         Ok(Self {
-            blas: std::cell::RefCell::new(fp8_gemm::BlasLt::new(stream)?),
+            blas: std::sync::Mutex::new(fp8_gemm::BlasLt::new(stream)?),
         })
     }
 
     fn linear(&self, act: &Tensor, w: &fp8_gemm::Fp8Weight, out_dtype: DType) -> Result<Tensor> {
-        fp8_gemm::fp8_linear(&mut self.blas.borrow_mut(), act, w, out_dtype)
+        let mut blas = self
+            .blas
+            .lock()
+            .map_err(|e| Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
+        fp8_gemm::fp8_linear(&mut blas, act, w, out_dtype)
     }
 
     fn grouped_linear(
@@ -46,7 +55,11 @@ impl Fp8Compute {
         n_groups: usize,
         out_dtype: DType,
     ) -> Result<Tensor> {
-        fp8_gemm::fp8_grouped_linear(&mut self.blas.borrow_mut(), act, w, n_groups, out_dtype)
+        let mut blas = self
+            .blas
+            .lock()
+            .map_err(|e| Error::msg(format!("fp8 blas lock poisoned: {e}")))?;
+        fp8_gemm::fp8_grouped_linear(&mut blas, act, w, n_groups, out_dtype)
     }
 }
 
@@ -216,6 +229,68 @@ impl DeepseekV4Config {
             .collect()
     }
 }
+/// Minimal config surface required to construct the shared mHC components
+/// (`DeepseekV4HyperConnection`, `DeepseekV4HyperHead`). Implemented by
+/// `DeepseekV4Config` and reused by the `glm5_next` module so GLM-5.3 reuses
+/// the same Manifold-Constrained Hyper-Connection code instead of copying it.
+pub trait HyperConnectionConfig {
+    fn hc_mult(&self) -> usize;
+    fn hc_sinkhorn_iters(&self) -> usize;
+    fn hc_eps(&self) -> f64;
+    fn hidden_size(&self) -> usize;
+    fn rms_norm_eps(&self) -> f64;
+}
+
+impl HyperConnectionConfig for DeepseekV4Config {
+    fn hc_mult(&self) -> usize {
+        self.hc_mult
+    }
+    fn hc_sinkhorn_iters(&self) -> usize {
+        self.hc_sinkhorn_iters
+    }
+    fn hc_eps(&self) -> f64 {
+        self.hc_eps
+    }
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+    fn rms_norm_eps(&self) -> f64 {
+        self.rms_norm_eps
+    }
+}
+
+/// Minimal config surface required to construct the shared MoE expert weights
+/// (`DeepseekV4Experts` routed experts + `DeepseekV4MLP` shared expert).
+/// Implemented by `DeepseekV4Config` and reused by the `glm5_next` module so
+/// GLM-5.3 reuses the same MoE compute instead of copying it.
+pub trait MoeExpertsConfig {
+    fn n_routed_experts(&self) -> usize;
+    fn moe_intermediate_size(&self) -> usize;
+    fn hidden_size(&self) -> usize;
+    fn swiglu_limit(&self) -> f64;
+    #[cfg(feature = "cuda")]
+    fn fp8_compute(&self) -> bool;
+}
+
+impl MoeExpertsConfig for DeepseekV4Config {
+    fn n_routed_experts(&self) -> usize {
+        self.n_routed_experts
+    }
+    fn moe_intermediate_size(&self) -> usize {
+        self.moe_intermediate_size
+    }
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+    fn swiglu_limit(&self) -> f64 {
+        self.swiglu_limit
+    }
+    #[cfg(feature = "cuda")]
+    fn fp8_compute(&self) -> bool {
+        self.fp8_compute
+    }
+}
+
 /// Unweighted RMS normalization, matching DeepSeek-V4 `UnweightedRMSNorm`:
 /// `x * rsqrt(mean(x^2) + eps)`. The norm factor is computed in f32 and the
 /// multiplication is performed in the input's dtype (as in the reference).
@@ -795,6 +870,32 @@ impl DeepseekV4Attention {
         }
     }
 
+    /// Capture the attention's mutable state (sliding-window KV cache, its fp8
+    /// scale, and the compressor's buffer/carry state) for bounded rollback.
+    /// Tensor handles are Arc-backed, so the snapshot shares the live buffers'
+    /// physical bytes rather than copying them.
+    pub fn snapshot_state(&self) -> DeepseekV4AttnState {
+        DeepseekV4AttnState {
+            kv_cache: self.kv_cache.clone(),
+            kv_cache_scale: self.kv_cache_scale.clone(),
+            compressor: self.compressor.as_ref().map(|c| c.snapshot_state()),
+        }
+    }
+
+    /// Restore the attention's mutable state from a snapshot captured by
+    /// [`Self::snapshot_state`]. The compressor is only restored when both the
+    /// live layer and the snapshot carry one (layer schedules are fixed by the
+    /// config, so a valid snapshot always matches).
+    pub fn restore_state(&mut self, snap: &DeepseekV4AttnState) {
+        self.kv_cache = snap.kv_cache.clone();
+        self.kv_cache_scale = snap.kv_cache_scale.clone();
+        if let Some(c) = &mut self.compressor {
+            if let Some(cs) = &snap.compressor {
+                c.restore_state(cs);
+            }
+        }
+    }
+
     /// Query-A projection: fp8-compute when enabled, eager matmul otherwise.
     fn q_a_apply(&self, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
@@ -1082,11 +1183,11 @@ impl DeepseekV4Attention {
         prev_len: usize,
         bs: usize,
     ) -> Result<(Tensor, Tensor, Tensor)> {
-        let (compressed_kv, block_bias) =
-            self.compressor
-                .as_mut()
-                .unwrap()
-                .forward(xs, q_residual, seqlen_offset)?;
+        let compressor = self
+            .compressor
+            .as_mut()
+            .ok_or_else(|| candle::Error::msg("compressed layer missing compressor"))?;
+        let (compressed_kv, block_bias) = compressor.forward(xs, q_residual, seqlen_offset)?;
         let k = Tensor::cat(&[k.clone(), compressed_kv.clone()], 2)?;
         let v = Tensor::cat(&[v, &compressed_kv], 2)?;
         let sliding = self
@@ -1169,6 +1270,17 @@ fn running_compressed_kv(
     }
 }
 
+/// Byte size of a tensor's backing storage (element count x element size).
+fn dsv4_tensor_bytes(t: &Tensor) -> u64 {
+    (t.elem_count() as u64).saturating_mul(t.dtype().size_in_bytes() as u64)
+}
+
+impl Default for CsaCompressionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CsaCompressionState {
     pub fn new() -> Self {
         Self {
@@ -1192,6 +1304,27 @@ impl CsaCompressionState {
     /// Running compressed KV `[B, T, head_dim]`, or empty `[B, 0, head_dim]`.
     fn running_compressed(&self, device: &Device, head_dim: usize, dtype: DType) -> Result<Tensor> {
         running_compressed_kv(&self.compressed_kv, device, head_dim, dtype)
+    }
+
+    /// Total bytes retained by this compression state's live tensors (window
+    /// buffer, running compressed KV, and the cross-call overlap carry). Used
+    /// to admit a bounded-rollback snapshot into the verification workspace
+    /// budget. Tensor handles are Arc-backed copies, so this is the physical
+    /// byte footprint shared with the live state.
+    pub fn retained_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for t in [
+            &self.buffer_kv,
+            &self.buffer_gate,
+            &self.compressed_kv,
+            &self.overlap_kv,
+            &self.overlap_gate,
+        ] {
+            if let Some(t) = t {
+                bytes += dsv4_tensor_bytes(t);
+            }
+        }
+        bytes
     }
 
     /// `store_compression_weights`: fold new projections into the buffer, peel
@@ -1648,6 +1781,40 @@ impl DeepseekV4Compressor {
         }
     }
 
+    /// Capture the compressor's evolving buffer/carry state for bounded
+    /// rollback. Tensor handles are Arc-backed, so this is a cheap copy of the
+    /// live buffers (shared physical bytes).
+    pub fn snapshot_state(&self) -> DeepseekV4CompressorState {
+        match self {
+            Self::Csa(c) => DeepseekV4CompressorState::Csa {
+                state: c.state.clone(),
+                indexer: c.indexer.state.clone(),
+            },
+            Self::Hca(c) => DeepseekV4CompressorState::Hca {
+                state: c.state.clone(),
+            },
+        }
+    }
+
+    /// Restore the compressor's buffer/carry state from a snapshot captured by
+    /// [`Self::snapshot_state`]. A layer-type mismatch is a no-op (the caller
+    /// guards layer schedules, so this only ever matches a valid snapshot).
+    pub fn restore_state(&mut self, snap: &DeepseekV4CompressorState) {
+        match (self, snap) {
+            (
+                Self::Csa(c),
+                DeepseekV4CompressorState::Csa { state, indexer },
+            ) => {
+                c.state = state.clone();
+                c.indexer.state = indexer.clone();
+            }
+            (Self::Hca(c), DeepseekV4CompressorState::Hca { state }) => {
+                c.state = state.clone();
+            }
+            _ => {}
+        }
+    }
+
     pub fn forward(
         &mut self,
         hidden_states: &Tensor,
@@ -1661,10 +1828,73 @@ impl DeepseekV4Compressor {
     }
 }
 
+/// A snapshot of a compressor's evolving buffer/carry state (window buffer,
+/// running compressed KV, cross-call overlap carry, and the Lightning Indexer
+/// state for CSA layers), captured so a rejected speculative draft can restore
+/// the compressor to the accept point. Private variant fields hold the state
+/// clones; consumers only pass it back to [`DeepseekV4Compressor::restore_state`]
+/// and read [`Self::retained_bytes`] for byte admission.
+#[derive(Clone)]
+pub enum DeepseekV4CompressorState {
+    /// CSA: the compressor's own overlap/buffer state plus the indexer's
+    /// independent compression state.
+    Csa {
+        state: CsaCompressionState,
+        indexer: CsaCompressionState,
+    },
+    /// HCA: the compressor's own buffer/running-KV state (no indexer).
+    Hca { state: HcaCompressionState },
+}
+
+impl DeepseekV4CompressorState {
+    /// Total retained tensor bytes across this compressor's state clones.
+    pub fn retained_bytes(&self) -> u64 {
+        match self {
+            Self::Csa { state, indexer } => state.retained_bytes() + indexer.retained_bytes(),
+            Self::Hca { state } => state.retained_bytes(),
+        }
+    }
+}
+
+/// A snapshot of a `DeepseekV4Attention`'s mutable state at an accept point,
+/// captured by [`DeepseekV4Attention::snapshot_state`] for bounded rollback of
+/// a rejected speculative draft. Holds the sliding-window KV cache, its fp8
+/// scale, and the compressor's buffer/carry state. Private fields; consumers
+/// pass it back to [`DeepseekV4Attention::restore_state`] and read
+/// [`Self::retained_bytes`] for byte admission.
+#[derive(Clone)]
+pub struct DeepseekV4AttnState {
+    kv_cache: Option<Tensor>,
+    kv_cache_scale: Option<Tensor>,
+    compressor: Option<DeepseekV4CompressorState>,
+}
+
+impl DeepseekV4AttnState {
+    /// Total retained tensor bytes across this snapshot's live state (sliding
+    /// KV cache + fp8 scale + compressor buffers). The snapshot shares the live
+    /// buffers' physical bytes (Arc-backed handles), so this is the footprint
+    /// that must be admitted to the verification workspace budget for bounded
+    /// rollback.
+    pub fn retained_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        if let Some(t) = &self.kv_cache {
+            bytes += dsv4_tensor_bytes(t);
+        }
+        if let Some(t) = &self.kv_cache_scale {
+            bytes += dsv4_tensor_bytes(t);
+        }
+        if let Some(c) = &self.compressor {
+            bytes += c.retained_bytes();
+        }
+        bytes
+    }
+}
 /// HCA compression state: buffered source projections, the running list of
-/// emitted compressed entries, and the total window count.
+/// emitted compressed entries, and the total window count. Public so the
+/// bounded-rollback snapshot type ([`DeepseekV4CompressorState`]) can hold it;
+/// its fields stay private.
 #[derive(Default, Clone, Debug)]
-struct HcaCompressionState {
+pub struct HcaCompressionState {
     buffer_kv: Option<Tensor>,
     buffer_gate: Option<Tensor>,
     compressed_kv: Option<Tensor>,
@@ -1672,6 +1902,19 @@ struct HcaCompressionState {
 }
 
 impl HcaCompressionState {
+    /// Total bytes retained by this compression state's live tensors (window
+    /// buffer and running compressed KV), used for bounded-rollback snapshot
+    /// byte admission.
+    pub fn retained_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for t in [&self.buffer_kv, &self.buffer_gate, &self.compressed_kv] {
+            if let Some(t) = t {
+                bytes += dsv4_tensor_bytes(t);
+            }
+        }
+        bytes
+    }
+
     /// Running compressed KV `[B, T, head_dim]`, or empty `[B, 0, head_dim]`.
     fn running_compressed(&self, device: &Device, head_dim: usize, dtype: DType) -> Result<Tensor> {
         running_compressed_kv(&self.compressed_kv, device, head_dim, dtype)
@@ -1866,17 +2109,17 @@ pub struct DeepseekV4HyperConnection {
 }
 
 impl DeepseekV4HyperConnection {
-    pub fn new(cfg: &DeepseekV4Config, vb: VarBuilder) -> Result<Self> {
-        let hc = cfg.hc_mult;
+    pub fn new<C: HyperConnectionConfig>(cfg: &C, vb: VarBuilder) -> Result<Self> {
+        let hc = cfg.hc_mult();
         let mix = (2 + hc) * hc;
-        let fn_ = vb.get((mix, hc * cfg.hidden_size), "fn")?;
+        let fn_ = vb.get((mix, hc * cfg.hidden_size()), "fn")?;
         let base = vb.get((mix,), "base")?;
         let scale = vb.get((3,), "scale")?;
         Ok(Self {
             hc_mult: hc,
-            hc_sinkhorn_iters: cfg.hc_sinkhorn_iters,
-            hc_eps: cfg.hc_eps,
-            input_norm: UnweightedRMSNorm::new(cfg.rms_norm_eps),
+            hc_sinkhorn_iters: cfg.hc_sinkhorn_iters(),
+            hc_eps: cfg.hc_eps(),
+            input_norm: UnweightedRMSNorm::new(cfg.rms_norm_eps()),
             fn_,
             base,
             scale,
@@ -1945,14 +2188,14 @@ pub struct DeepseekV4HyperHead {
 }
 
 impl DeepseekV4HyperHead {
-    pub fn new(cfg: &DeepseekV4Config, vb: VarBuilder) -> Result<Self> {
-        let hc = cfg.hc_mult;
-        let hc_fn = vb.get((hc, hc * cfg.hidden_size), "hc_fn")?;
+    pub fn new<C: HyperConnectionConfig>(cfg: &C, vb: VarBuilder) -> Result<Self> {
+        let hc = cfg.hc_mult();
+        let hc_fn = vb.get((hc, hc * cfg.hidden_size()), "hc_fn")?;
         let hc_base = vb.get((hc,), "hc_base")?;
         let hc_scale = vb.get((1,), "hc_scale")?;
         Ok(Self {
-            hc_eps: cfg.hc_eps,
-            input_norm: UnweightedRMSNorm::new(cfg.rms_norm_eps),
+            hc_eps: cfg.hc_eps(),
+            input_norm: UnweightedRMSNorm::new(cfg.rms_norm_eps()),
             hc_fn,
             hc_base,
             hc_scale,
@@ -1992,9 +2235,9 @@ pub struct DeepseekV4MLP {
 }
 
 impl DeepseekV4MLP {
-    pub fn new(cfg: &DeepseekV4Config, vb: VarBuilder) -> Result<Self> {
-        let inter = cfg.moe_intermediate_size;
-        let hidden = cfg.hidden_size;
+    pub fn new<C: MoeExpertsConfig>(cfg: &C, vb: VarBuilder) -> Result<Self> {
+        let inter = cfg.moe_intermediate_size();
+        let hidden = cfg.hidden_size();
         let gate_proj = candle_nn::linear_no_bias(hidden, inter, vb.pp("gate_proj"))?;
         let up_proj = candle_nn::linear_no_bias(hidden, inter, vb.pp("up_proj"))?;
         let down_proj = candle_nn::linear_no_bias(inter, hidden, vb.pp("down_proj"))?;
@@ -2002,7 +2245,7 @@ impl DeepseekV4MLP {
             gate_proj,
             up_proj,
             down_proj,
-            limit: cfg.swiglu_limit,
+            limit: cfg.swiglu_limit(),
         })
     }
 
@@ -2029,14 +2272,14 @@ pub struct DeepseekV4Experts {
 }
 
 impl DeepseekV4Experts {
-    pub fn new(cfg: &DeepseekV4Config, vb: VarBuilder) -> Result<Self> {
-        let e = cfg.n_routed_experts;
-        let inter = cfg.moe_intermediate_size;
-        let hidden = cfg.hidden_size;
+    pub fn new<C: MoeExpertsConfig>(cfg: &C, vb: VarBuilder) -> Result<Self> {
+        let e = cfg.n_routed_experts();
+        let inter = cfg.moe_intermediate_size();
+        let hidden = cfg.hidden_size();
         let gate_up_proj = vb.get((e, 2 * inter, hidden), "gate_up_proj")?;
         let down_proj = vb.get((e, hidden, inter), "down_proj")?;
         #[cfg(feature = "cuda")]
-        let fp8 = if cfg.fp8_compute {
+        let fp8 = if cfg.fp8_compute() {
             let compute = Fp8Compute::new(vb.device())?;
             // Flatten to `(E * rows, cols)` so each expert occupies a contiguous
             // row block (gate_up `[E, 2*inter, hidden]`, down `[E, hidden, inter]`).
@@ -2054,7 +2297,7 @@ impl DeepseekV4Experts {
             num_experts: e,
             gate_up_proj,
             down_proj,
-            limit: cfg.swiglu_limit,
+            limit: cfg.swiglu_limit(),
             #[cfg(feature = "cuda")]
             fp8,
         })
@@ -2281,7 +2524,11 @@ impl DeepseekV4SparseMoeBlock {
         let flat = x.reshape((bs * seq, d))?;
         let (weights, indices) = match &self.gate {
             DeepseekV4MoeGate::TopK(g) => g.forward(&flat)?,
-            DeepseekV4MoeGate::Hash(g) => g.forward(&flat, input_ids.unwrap())?,
+            DeepseekV4MoeGate::Hash(g) => {
+                let ids = input_ids
+                    .ok_or_else(|| candle::Error::msg("hash-routed layer requires input_ids"))?;
+                g.forward(&flat, ids)?
+            }
         };
         let routed = self
             .experts
