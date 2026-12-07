@@ -248,7 +248,7 @@ fn main() -> Result<()> {
         Some(conv_mode) => match conv_mode.as_str() {
             "chatml_direct" => Conversation::conv_chatml_direct(),
             "llava_v1" => Conversation::conv_llava_v1(),
-            _ => todo!("not implement yet"),
+            other => bail!("unsupported conv_mode {other:?}; expected chatml_direct or llava_v1"),
         },
         None => bail!("conv_mode is required"),
     };

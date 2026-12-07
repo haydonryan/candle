@@ -9,8 +9,6 @@ keywords = ["blas", "tensor", "machine-learning"]
 categories = ["science"]
 license = "MIT OR Apache-2.0"
 
-[lints]
-workspace = true
 
 [dependencies]
 

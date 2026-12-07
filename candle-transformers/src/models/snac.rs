@@ -201,7 +201,7 @@ impl Module for LocalMHA {
             .transpose(1, 2)?
             .contiguous()?;
         let (q, k) = match self.rel_pos {
-            Some(_) => todo!(),
+            Some(_) => candle::bail!("snac relative-position attention is not implemented"),
             None => (q, k),
         };
         let out = {

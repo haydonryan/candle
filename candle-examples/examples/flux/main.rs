@@ -190,7 +190,7 @@ fn run(args: Args) -> Result<()> {
                         Model::Schnell => api
                             .repo(hf_hub::Repo::model("lmz/candle-flux".to_string()))
                             .get("flux1-schnell.gguf")?,
-                        Model::Dev => todo!(),
+                        Model::Dev => anyhow::bail!("flux quantized Dev model file is not supported"),
                     };
                     let vb = candle_transformers::quantized_var_builder::VarBuilder::from_gguf(
                         model_file, &device,

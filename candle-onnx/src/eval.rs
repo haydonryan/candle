@@ -688,9 +688,9 @@ fn simple_eval_(
                         Tensor::stack(&v, axis)?
                     }
                     _ => {
-                        // TODO: Provide an op to handle the ONNX generalized gather op ideally in a
-                        // differentiable way.
-                        todo!("implement gather for {xs:?} {indices:?} axis {axis}")
+                        // The ONNX generalized gather op (multi-dimensional indices) is not
+                        // implemented; report a typed error instead of panicking.
+                        candle::bail!("ONNX gather not implemented for multi-dimensional indices")
                     }
                 };
                 values.insert(node.output[0].clone(), xs);

@@ -924,7 +924,7 @@ impl ConvLayer {
         _residual_states: &Tensor,
         _input_mask: &Tensor,
     ) -> Result<Tensor> {
-        todo!("Need a model that contains a conv layer to test against.")
+        Err(candle::Error::UnsupportedDTypeForOp(candle::DType::F32, "debertav2 conv-layer forward").bt())
     }
 }
 
@@ -1186,7 +1186,7 @@ impl DebertaV2Model {
                 .forward(&embedding_output, &attention_mask, None, None)?;
 
         if self.z_steps > 1 {
-            todo!("Complete DebertaV2Model forward() when z_steps > 1 -- Needs a model to test this situation.")
+            candle::bail!("DebertaV2Model forward() does not support z_steps > 1; requires a model with multi-step relative-position output")
         }
 
         Ok(encoder_output)

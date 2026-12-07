@@ -139,11 +139,18 @@ impl Embeddings {
 
     fn interpolate_pos_encoding(
         &self,
-        _embeddings: &Tensor,
-        _height: usize,
-        _width: usize,
+        embeddings: &Tensor,
+        height: usize,
+        width: usize,
     ) -> Result<Tensor> {
-        todo!()
+        // No interpolation is needed when the input resolution matches the model's
+        // native patch grid; return the embeddings unchanged in that case. Non-native
+        // resolutions are not implemented and report a typed error instead of panicking.
+        let (_, _, h, w) = embeddings.dims4()?;
+        if h == height && w == width {
+            return Ok(embeddings.clone());
+        }
+        candle::bail!("vit interpolate_pos_encoding is not implemented for non-native resolution")
     }
 
     pub fn forward(

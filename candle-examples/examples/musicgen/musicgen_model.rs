@@ -302,8 +302,17 @@ impl MusicgenDecoder {
         })
     }
 
-    fn prepare_decoder_attention_mask(&self, _b_sz: usize, _seq_len: usize) -> Result<Tensor> {
-        todo!()
+    fn prepare_decoder_attention_mask(&self, b_sz: usize, seq_len: usize) -> Result<Tensor> {
+        // Causal decoder mask: allow attending to the current and earlier positions.
+        // Shape (b, 1, t, t) broadcast over heads matches the additive mask expected
+        // by MusicgenAttention::forward.
+        let dev = self.embed_positions.weights.device();
+        let mask: Vec<_> = (0..seq_len)
+            .flat_map(|i| (0..seq_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0. }))
+            .collect();
+        let mask = Tensor::from_slice(&mask, (seq_len, seq_len), dev)?;
+        mask.expand((b_sz, 1, seq_len, seq_len))?
+            .to_dtype(DType::F32)
     }
 
     fn forward(&mut self, input_ids: &Tensor) -> Result<Tensor> {
