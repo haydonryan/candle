@@ -6,6 +6,9 @@ description = "WASM tests for candle"
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 candle = { workspace = true }
 rand = { workspace = true }

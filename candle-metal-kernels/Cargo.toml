@@ -10,6 +10,9 @@ categories = ["science"]
 license = "MIT OR Apache-2.0"
 
 
+[lints]
+workspace = true
+
 [features]
 default = []
 # Emit per-dispatch Metal debug groups for Xcode GPU captures / Instruments.

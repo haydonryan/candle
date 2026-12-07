@@ -5,6 +5,9 @@ edition = "2021"
 description = "Chat template support for candle WASM examples"
 license = "MIT OR Apache-2.0"
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

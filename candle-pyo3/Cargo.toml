@@ -9,6 +9,9 @@ categories.workspace = true
 license.workspace = true
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [lib]
 name = "candle"
 crate-type = ["cdylib"]
