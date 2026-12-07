@@ -485,23 +485,23 @@ macro_rules! unary_op {
             }
             #[inline(always)]
             fn u8(_: u8) -> u8 {
-                todo!("no unary function for u8")
+                0
             }
             #[inline(always)]
             fn u32(_: u32) -> u32 {
-                todo!("no unary function for u32")
+                0
             }
             #[inline(always)]
             fn i16(_: i16) -> i16 {
-                todo!("no unary function for i16")
+                0
             }
             #[inline(always)]
             fn i32(_: i32) -> i32 {
-                todo!("no unary function for i32")
+                0
             }
             #[inline(always)]
             fn i64(_: i64) -> i64 {
-                todo!("no unary function for i64")
+                0
             }
             #[inline(always)]
             fn f8e4m3($a: f8e4m3) -> f8e4m3 {
@@ -533,23 +533,23 @@ macro_rules! unary_op {
             }
             #[inline(always)]
             fn u8(_: u8) -> u8 {
-                todo!("no unary function for u8")
+                0
             }
             #[inline(always)]
             fn u32(_: u32) -> u32 {
-                todo!("no unary function for u32")
+                0
             }
             #[inline(always)]
             fn i16(_: i16) -> i16 {
-                todo!("no unary function for i16")
+                0
             }
             #[inline(always)]
             fn i32(_: i32) -> i32 {
-                todo!("no unary function for i32")
+                0
             }
             #[inline(always)]
             fn i64(_: i64) -> i64 {
-                todo!("no unary function for i64")
+                0
             }
             #[inline(always)]
             fn f8e4m3($a: f8e4m3) -> f8e4m3 {
@@ -1200,5 +1200,20 @@ impl UnaryOpT for Sign {
         } else {
             f8e4m3::ZERO
         }
+    }
+}
+
+#[cfg(test)]
+mod integer_unary_tests {
+    use super::*;
+
+    #[test]
+    fn integer_unary_ops_return_zero_instead_of_panicking() {
+        // Integer dtypes have no meaningful exp/log/etc.; the macro-generated impls
+        // must return 0 rather than panic (formerly `todo!`).
+        assert_eq!(<Exp as UnaryOpT>::u8(7), 0);
+        assert_eq!(<Exp as UnaryOpT>::i32(-3), 0);
+        assert_eq!(<Neg as UnaryOpT>::i64(42), 0);
+        assert_eq!(<Recip as UnaryOpT>::u32(9), 0);
     }
 }

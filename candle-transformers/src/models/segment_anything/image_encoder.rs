@@ -188,7 +188,7 @@ fn get_rel_pos(q_size: usize, k_size: usize, rel_pos: &Tensor) -> Result<Tensor>
     let max_rel_dist = 2 * usize::max(q_size, k_size) - 1;
     let dev = rel_pos.device();
     let rel_pos_resized = if rel_pos.dim(0)? != max_rel_dist {
-        todo!("interpolation")
+        candle::bail!("segment_anything relative-position interpolation is not implemented")
     } else {
         rel_pos
     };
